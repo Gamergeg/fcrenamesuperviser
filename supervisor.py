@@ -39,7 +39,8 @@ DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")  # must be the same as the worker
 
 OWNER_ID = int(required("OWNER_ID"))
 ADMIN_IDS = parse_ids(os.getenv("ADMIN_IDS", "")) | {OWNER_ID}
-GROUP_IDS = parse_ids(required("GROUP_IDS"))  # the group(s) where you drop files, e.g. -1001234567890
+# Optional fallback only; groups can now be added/removed inside the bot via /addgroup & /delgroup
+SEED_GROUP_IDS = parse_ids(os.getenv("GROUP_IDS", ""))
 
 ACK_QUEUE = os.getenv("ACK_QUEUE", "1") == "1"  # reply "Queued #n" in the group
 NOTIFY = os.getenv("NOTIFY", "1") == "1"  # reply in the group when a file is done / failed
@@ -73,14 +74,42 @@ mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=20000)
 db = mongo_client[DB_NAME]
 jobs_col = db["rename_jobs"]
 workers_col = db["rename_workers"]
+groups_col = db["rename_groups"]
 
 try:
     mongo_client.admin.command("ping")
     print("MongoDB connected successfully!", flush=True)
     jobs_col.create_index([("status", 1), ("created", 1)])
     workers_col.create_index("last_seen")
+    groups_col.create_index("chat_id", unique=True)
+    for gid in SEED_GROUP_IDS:
+        groups_col.update_one(
+            {"chat_id": int(gid)},
+            {"$setOnInsert": {"chat_id": int(gid), "title": "Seeded Group", "added_at": time.time()}},
+            upsert=True,
+        )
 except Exception as e:
     print("MongoDB error:", e, flush=True)
+
+
+def get_active_groups_sync() -> set:
+    return {int(doc["chat_id"]) for doc in groups_col.find({}, {"chat_id": 1})}
+
+
+def add_group_sync(chat_id: int, title: str, added_by: int | None):
+    groups_col.update_one(
+        {"chat_id": int(chat_id)},
+        {
+            "$set": {"title": (title or "Group")[:200]},
+            "$setOnInsert": {"chat_id": int(chat_id), "added_by": added_by, "added_at": time.time()},
+        },
+        upsert=True,
+    )
+
+
+def remove_group_sync(chat_id: int) -> bool:
+    res = groups_col.delete_one({"chat_id": int(chat_id)})
+    return res.deleted_count > 0
 
 
 # ---------------- HELPERS ----------------
@@ -134,30 +163,104 @@ async def _is_admin(_, __, m):
 
 
 async def _in_group(_, __, m):
-    return bool(m.chat) and int(m.chat.id) in GROUP_IDS
+    if not m.chat or m.chat.type not in ("group", "supergroup"):
+        return False
+    active_groups = await asyncio.to_thread(get_active_groups_sync)
+    return int(m.chat.id) in active_groups
 
 
 admin_filter = filters.create(_is_admin)
 group_filter = filters.create(_in_group)
 
 
-# ---------------- DEBUG (remove later) ----------------
+# ---------------- DEBUG & GROUP MANAGEMENT ----------------
 @bot.on_message(filters.group, group=-1)
 async def debug_group(client, message):
     uid = message.from_user.id if message.from_user else None
     print(f"[DEBUG] group msg chat={message.chat.id} from={uid} media={message.media}", flush=True)
 
 
+@bot.on_message(filters.command("ping"))
+async def ping_cmd(client, message):
+    uid = message.from_user.id if message.from_user else None
+    await message.reply_text(f"🏓 Pong! Chat: `{message.chat.id}` | Your ID: `{uid}`")
+
+
 @bot.on_message(filters.command("chatid"))
 async def chatid_cmd(client, message):
     uid = message.from_user.id if message.from_user else None
     cid = int(message.chat.id)
+    active_groups = await asyncio.to_thread(get_active_groups_sync)
     await message.reply_text(
         f"Chat ID: `{cid}`\n"
         f"Your ID: `{uid}` {'(anonymous admin - turn it off)' if uid is None else ''}\n"
-        f"Chat in GROUP_IDS: `{cid in GROUP_IDS}`\n"
+        f"Group active in DB: `{cid in active_groups}`\n"
         f"You are admin: `{uid in ADMIN_IDS}`"
     )
+
+
+@bot.on_message(admin_filter & filters.command("addgroup"))
+async def addgroup_cmd(client, message):
+    target_id = None
+    title = message.chat.title if message.chat and message.chat.type in ("group", "supergroup") else "Group"
+
+    if len(message.command) > 1:
+        raw = message.command[1].strip()
+        if raw.lstrip("-").isdigit():
+            target_id = int(raw)
+    elif message.chat and message.chat.type in ("group", "supergroup"):
+        target_id = int(message.chat.id)
+
+    if not target_id:
+        await message.reply_text(
+            "Use `/addgroup` inside the target group, or send `/addgroup -1001234567890` in chat."
+        )
+        return
+
+    try:
+        chat = await client.get_chat(target_id)
+        title = chat.title or title
+    except Exception:
+        pass
+
+    uid = message.from_user.id if message.from_user else None
+    await asyncio.to_thread(add_group_sync, target_id, title, uid)
+    await message.reply_text(f"✅ Added group: **{esc(title)}** (`{target_id}`)")
+
+
+@bot.on_message(admin_filter & filters.command("delgroup"))
+async def delgroup_cmd(client, message):
+    target_id = None
+    if len(message.command) > 1:
+        raw = message.command[1].strip()
+        if raw.lstrip("-").isdigit():
+            target_id = int(raw)
+    elif message.chat and message.chat.type in ("group", "supergroup"):
+        target_id = int(message.chat.id)
+
+    if not target_id:
+        await message.reply_text("Use `/delgroup` inside the group or `/delgroup -1001234567890`.")
+        return
+
+    removed = await asyncio.to_thread(remove_group_sync, target_id)
+    if removed:
+        await message.reply_text(f"🗑 Removed group `{target_id}`.")
+    else:
+        await message.reply_text(f"⚠️ Group `{target_id}` was not in the active list.")
+
+
+@bot.on_message(filters.private & admin_filter & filters.command("groups"))
+async def list_groups_cmd(client, message):
+    docs = await asyncio.to_thread(lambda: list(groups_col.find({}).sort("added_at", 1)))
+    if not docs:
+        await message.reply_text(
+            "No active groups added yet.\nAdd the bot to your group and send `/addgroup` there."
+        )
+        return
+    lines = ["👥 **Active Rename Groups**\n"]
+    for i, g in enumerate(docs, 1):
+        lines.append(f"{i}. **{esc(g.get('title') or 'Group')}** — `{g['chat_id']}`")
+    await message.reply_text("\n".join(lines)[:4000])
 
 
 # ---------------- ENQUEUE (files dropped in the group) ----------------
@@ -206,7 +309,6 @@ async def on_group_file(client, message):
 def requeue_stale_sync():
     now = time.time()
     stale = {"status": "processing", "lease_at": {"$lt": now - STALE_SECONDS}}
-    # Too many attempts -> fail it instead of looping forever.
     jobs_col.update_many(
         {**stale, "attempts": {"$gte": MAX_ATTEMPTS}},
         {"$set": {"status": "failed", "error": "Worker lost too many times", "finished_at": now, "notified": False}},
@@ -263,7 +365,7 @@ async def notifier_loop(client):
                     await asyncio.sleep(int(e.value) + 1)
                 except Exception as e:
                     print(f"[NOTIFY ERROR] {type(e).__name__}: {e}", flush=True)
-                await asyncio.sleep(3.2)  # stay under the group message rate limit
+                await asyncio.sleep(3.2)
         except Exception as e:
             print(f"[NOTIFIER ERROR] {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(5)
@@ -272,7 +374,12 @@ async def notifier_loop(client):
 # ---------------- COMMANDS ----------------
 HELP_TEXT = (
     "🧭 **Rename Supervisor**\n\n"
-    "Drop files in the connected group. They go into one queue, and every free rename bot takes the next file automatically.\n\n"
+    "Add groups inside the bot using `/addgroup` and drop files there. "
+    "They go into one queue, and every free rename bot takes the next file automatically.\n\n"
+    "/addgroup — add current group (or `/addgroup <chat_id>`)\n"
+    "/delgroup — remove group (or `/delgroup <chat_id>`)\n"
+    "/groups — list active groups\n"
+    "/ping — test if bot responds\n"
     "/status — queue + workers summary\n"
     "/workers — every rename bot, what it is doing\n"
     "/queue — files waiting / in progress\n"
@@ -280,7 +387,7 @@ HELP_TEXT = (
     "/stop — cancel waiting AND running files\n"
     "/retry — put failed files back in the queue\n"
     "/cleanworkers — forget offline workers\n"
-    "/chatid — show chat ID and your ID (works in groups too)"
+    "/chatid — show chat ID and your ID"
 )
 
 
@@ -444,7 +551,7 @@ async def main():
     me = await bot.get_me()
     print(f"Supervisor started as @{me.username}", flush=True)
 
-    for gid in GROUP_IDS:
+    for gid in sorted(await asyncio.to_thread(get_active_groups_sync)):
         try:
             chat = await bot.get_chat(gid)
             print(f"[GROUP OK] {gid} -> {chat.title}", flush=True)
