@@ -11,7 +11,7 @@ from pymongo import MongoClient
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-from pyrogram import Client, filters, idle
+from pyrogram import Client, enums, filters, idle
 from pyrogram.errors import FloodWait
 
 
@@ -39,7 +39,7 @@ DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")  # must be the same as the worker
 
 OWNER_ID = int(required("OWNER_ID"))
 ADMIN_IDS = parse_ids(os.getenv("ADMIN_IDS", "")) | {OWNER_ID}
-# Optional fallback only; groups can now be added/removed inside the bot via /addgroup & /delgroup
+# Optional fallback only; groups can be added/removed inside the bot via /addgroup & /delgroup
 SEED_GROUP_IDS = parse_ids(os.getenv("GROUP_IDS", ""))
 
 ACK_QUEUE = os.getenv("ACK_QUEUE", "1") == "1"  # reply "Queued #n" in the group
@@ -113,6 +113,27 @@ def remove_group_sync(chat_id: int) -> bool:
 
 
 # ---------------- HELPERS ----------------
+def is_group_chat(chat) -> bool:
+    if not chat:
+        return False
+    ctype = getattr(chat, "type", None)
+    return ctype in (
+        enums.ChatType.GROUP,
+        enums.ChatType.SUPERGROUP,
+        "group",
+        "supergroup",
+    )
+
+
+def extract_media(message):
+    """Extract renameable media from direct or forwarded messages."""
+    for kind in ("document", "video", "audio", "animation"):
+        media = getattr(message, kind, None)
+        if media:
+            return media, kind
+    return None, None
+
+
 def human_duration(seconds) -> str:
     seconds = int(max(0, seconds))
     d, rem = divmod(seconds, 86400)
@@ -163,7 +184,7 @@ async def _is_admin(_, __, m):
 
 
 async def _in_group(_, __, m):
-    if not m.chat or m.chat.type not in ("group", "supergroup"):
+    if not is_group_chat(m.chat):
         return False
     active_groups = await asyncio.to_thread(get_active_groups_sync)
     return int(m.chat.id) in active_groups
@@ -177,7 +198,11 @@ group_filter = filters.create(_in_group)
 @bot.on_message(filters.group, group=-1)
 async def debug_group(client, message):
     uid = message.from_user.id if message.from_user else None
-    print(f"[DEBUG] group msg chat={message.chat.id} from={uid} media={message.media}", flush=True)
+    print(
+        f"[DEBUG] group msg chat={message.chat.id} type={message.chat.type} "
+        f"from={uid} fwd={bool(message.forward_date or message.forward_origin)} media={message.media}",
+        flush=True,
+    )
 
 
 @bot.on_message(filters.command("ping"))
@@ -202,13 +227,13 @@ async def chatid_cmd(client, message):
 @bot.on_message(admin_filter & filters.command("addgroup"))
 async def addgroup_cmd(client, message):
     target_id = None
-    title = message.chat.title if message.chat and message.chat.type in ("group", "supergroup") else "Group"
+    title = message.chat.title if is_group_chat(message.chat) else "Group"
 
     if len(message.command) > 1:
         raw = message.command[1].strip()
         if raw.lstrip("-").isdigit():
             target_id = int(raw)
-    elif message.chat and message.chat.type in ("group", "supergroup"):
+    elif is_group_chat(message.chat):
         target_id = int(message.chat.id)
 
     if not target_id:
@@ -235,7 +260,7 @@ async def delgroup_cmd(client, message):
         raw = message.command[1].strip()
         if raw.lstrip("-").isdigit():
             target_id = int(raw)
-    elif message.chat and message.chat.type in ("group", "supergroup"):
+    elif is_group_chat(message.chat):
         target_id = int(message.chat.id)
 
     if not target_id:
@@ -263,10 +288,8 @@ async def list_groups_cmd(client, message):
     await message.reply_text("\n".join(lines)[:4000])
 
 
-# ---------------- ENQUEUE (files dropped in the group) ----------------
-def enqueue_sync(message):
-    media = message.document or message.video
-    kind = "video" if message.video else "document"
+# ---------------- ENQUEUE (direct + forwarded files in the group) ----------------
+def enqueue_sync(message, media, kind: str):
     name = getattr(media, "file_name", None)
     if not name:
         caption = str(message.caption or "")
@@ -289,20 +312,35 @@ def enqueue_sync(message):
     return res.upserted_id is not None, pos
 
 
-@bot.on_message(group_filter & admin_filter & (filters.document | filters.video))
-async def on_group_file(client, message):
+@bot.on_message(group_filter)
+async def on_group_message(client, message):
+    media, kind = extract_media(message)
+    if not media:
+        return
+
+    uid = message.from_user.id if message.from_user else None
+    if uid not in ADMIN_IDS:
+        print(
+            f"[SKIP FILE] chat={message.chat.id} msg={message.id} from={uid} "
+            f"(not in ADMIN_IDS or anonymous admin)",
+            flush=True,
+        )
+        return
+
     try:
-        inserted, pos = await asyncio.to_thread(enqueue_sync, message)
+        inserted, pos = await asyncio.to_thread(enqueue_sync, message, media, kind)
+        print(f"[ENQUEUED] chat={message.chat.id} msg={message.id} kind={kind} pos={pos}", flush=True)
     except Exception as e:
         print(f"[ENQUEUE ERROR] {type(e).__name__}: {e}", flush=True)
         return
+
     if inserted and ACK_QUEUE:
         try:
             await message.reply_text(f"📥 Queued (#{pos})")
         except FloodWait as e:
             await asyncio.sleep(int(e.value) + 1)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[ACK REPLY ERROR] {type(e).__name__}: {e}", flush=True)
 
 
 # ---------------- BACKGROUND LOOPS ----------------
@@ -374,7 +412,7 @@ async def notifier_loop(client):
 # ---------------- COMMANDS ----------------
 HELP_TEXT = (
     "🧭 **Rename Supervisor**\n\n"
-    "Add groups inside the bot using `/addgroup` and drop files there. "
+    "Add groups inside the bot using `/addgroup` and drop or forward files there. "
     "They go into one queue, and every free rename bot takes the next file automatically.\n\n"
     "/addgroup — add current group (or `/addgroup <chat_id>`)\n"
     "/delgroup — remove group (or `/delgroup <chat_id>`)\n"
