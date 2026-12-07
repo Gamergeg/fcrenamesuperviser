@@ -35,6 +35,7 @@ API_ID = int(required("API_ID"))
 API_HASH = required("API_HASH")
 SUPERVISOR_BOT_TOKEN = required("SUPERVISOR_BOT_TOKEN")
 MONGO_URI = required("MONGO_URI")
+DB_CHANNEL_ID = int(required("DB_CHANNEL_ID"))  # shared channel: supervisor + every worker must be members/admins
 DB_NAME = os.getenv("DB_NAME", "FcsonicBotDB")  # must be the EXACT same across supervisor & all workers
 
 OWNER_ID = int(required("OWNER_ID"))
@@ -146,19 +147,22 @@ admin_filter = filters.create(_is_admin)
 
 
 # ---------------- ENQUEUE (files sent/forwarded to bot DM) ----------------
-def enqueue_sync(message, media, kind: str):
+def enqueue_sync(message, media, kind: str, source_channel_id: int, source_message_id: int):
+    """Store the copied channel message location, not the supervisor's private message."""
     name = getattr(media, "file_name", None)
     if not name:
         caption = str(message.caption or "")
         name = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "") or kind
 
-    chat_id = int(message.chat.id)
-    msg_id = int(message.id)
+    chat_id = int(message.chat.id)  # original private chat, used for notifications
+    msg_id = int(message.id)        # original message, used for reply-to notifications
     now = time.time()
 
     doc = {
         "chat_id": chat_id,
         "msg_id": msg_id,
+        "source_channel_id": int(source_channel_id),
+        "source_msg_id": int(source_message_id),
         "kind": kind,
         "file_name": str(name)[:300],
         "size": int(getattr(media, "file_size", 0) or 0),
@@ -185,12 +189,26 @@ async def on_private_message(client, message):
         return
 
     try:
-        inserted, pos = await asyncio.to_thread(enqueue_sync, message, media, kind)
-        print(f"[ENQUEUED] chat={message.chat.id} msg={message.id} kind={kind} pos={pos}", flush=True)
+        # Copy the incoming file to a channel that every worker bot can access.
+        copied = await client.copy_message(
+            chat_id=DB_CHANNEL_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.id,
+        )
+        inserted, pos = await asyncio.to_thread(
+            enqueue_sync, message, media, kind, DB_CHANNEL_ID, copied.id
+        )
+        print(
+            f"[ENQUEUED] original={message.chat.id}/{message.id} "
+            f"source={DB_CHANNEL_ID}/{copied.id} kind={kind} pos={pos}",
+            flush=True,
+        )
     except Exception as e:
         print(f"[ENQUEUE ERROR] {type(e).__name__}: {e}", flush=True)
         try:
-            await message.reply_text(f"❌ Failed to add to queue: `{esc(e)}`")
+            await message.reply_text(
+                f"❌ Failed to copy/add file. Check Supervisor admin access in DB channel. `{esc(e)}`"
+            )
         except Exception:
             pass
         return
