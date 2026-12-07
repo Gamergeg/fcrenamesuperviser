@@ -141,6 +141,25 @@ admin_filter = filters.create(_is_admin)
 group_filter = filters.create(_in_group)
 
 
+# ---------------- DEBUG (remove later) ----------------
+@bot.on_message(filters.group, group=-1)
+async def debug_group(client, message):
+    uid = message.from_user.id if message.from_user else None
+    print(f"[DEBUG] group msg chat={message.chat.id} from={uid} media={message.media}", flush=True)
+
+
+@bot.on_message(filters.command("chatid"))
+async def chatid_cmd(client, message):
+    uid = message.from_user.id if message.from_user else None
+    cid = int(message.chat.id)
+    await message.reply_text(
+        f"Chat ID: `{cid}`\n"
+        f"Your ID: `{uid}` {'(anonymous admin - turn it off)' if uid is None else ''}\n"
+        f"Chat in GROUP_IDS: `{cid in GROUP_IDS}`\n"
+        f"You are admin: `{uid in ADMIN_IDS}`"
+    )
+
+
 # ---------------- ENQUEUE (files dropped in the group) ----------------
 def enqueue_sync(message):
     media = message.document or message.video
@@ -260,7 +279,8 @@ HELP_TEXT = (
     "/clearqueue — cancel all waiting files\n"
     "/stop — cancel waiting AND running files\n"
     "/retry — put failed files back in the queue\n"
-    "/cleanworkers — forget offline workers"
+    "/cleanworkers — forget offline workers\n"
+    "/chatid — show chat ID and your ID (works in groups too)"
 )
 
 
@@ -417,17 +437,6 @@ async def cleanworkers_cmd(client, message):
     await message.reply_text(f"🧽 Removed `{removed}` offline workers from the list.")
 
 
-@bot.on_message(filters.command("chatid"))
-async def chatid_cmd(client, message):
-    uid = message.from_user.id if message.from_user else None
-    cid = int(message.chat.id)
-    await message.reply_text(
-        f"Chat ID: `{cid}`\n"
-        f"Your ID: `{uid}` {'(anonymous admin - turn it off)' if uid is None else ''}\n"
-        f"Chat in GROUP_IDS: `{cid in GROUP_IDS}`\n"
-        f"You are admin: `{uid in ADMIN_IDS}`"
-    )
-    
 # ---------------- STARTUP ----------------
 async def main():
     start_health_server()
